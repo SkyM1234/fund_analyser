@@ -13,7 +13,7 @@ from app.core.llm_concurrency import llm_ainvoke
 from app.agent.multi_agent_state import MultiAgentState, SubTask
 from app.agent.plan_validation import PlanValidationError, validate_supervisor_plan
 from app.agent.state_reducers import CLEARED, NewPlan
-from app.services.router import RouteResult
+from app.services.router import RouteResult, _parse_route
 from app.tools.conversation_utils import request_history_for_prompt
 from app.tools.llm_json import extract_json_block
 
@@ -59,12 +59,18 @@ SUPERVISOR_SYSTEM_PROMPT = """你是基金分析系统的 Supervisor Agent，负
 4. depends_on 中的每个任务 ID 必须指向已定义的任务，依赖图不能存在循环。
 5. 每个新任务的 status 必须为 "pending"。
 6. 不得添加背景介绍、投资建议、收益预测或与问题无关的比较任务。
-7. 只有通用解释且无需查询任何基金数据时，才可以返回空的 plan。
+7. 只有通用解释且无需查询任何基金数据，或确实需要用户补充必要信息时，才可以返回空的 plan。
 8. 涉及基金具体数据、历史披露、日期、规模、份额、排序、时间线或比较时，必须生成至少一个任务，
-   不得返回空的 plan。
+   不得返回空的 plan；确实缺少必要信息、必须澄清时除外。
+9. 在本次规划调用中一并理解上下文，resolved_query 仅补全当前问题中的省略和指代，
+   保留全部条件、否定和时间；当前问题优先，新话题不得继承历史基金或条件。
+10. 缺少必要筛选条件或问题存在无法消除的歧义时，needs_clarification=true，plan=[]，
+    不猜测、不创建检索任务。正常规划时 needs_clarification=false。
 
 只输出 JSON：
 {
+  "resolved_query": "补全后的当前问题",
+  "needs_clarification": false,
   "plan": [
     {
       "task_id": "t1",
@@ -278,6 +284,23 @@ async def _generate_new_plan(
                 {"role": "user", "content": prompt + validation_feedback},
             ])
             plan_data = json.loads(extract_json_block(response.content))
+            updated_route = None
+            if route_result and (
+                route_result.needs_clarification is None
+                or isinstance(plan_data, dict) and {"resolved_query", "needs_clarification"} & plan_data.keys()
+            ):
+                if not isinstance(plan_data, dict) or not {"resolved_query", "needs_clarification"}.issubset(plan_data):
+                    raise ValueError("规划结果缺少上下文字段")
+                updated_route = _parse_route(json.dumps({
+                    **route_result.model_dump(),
+                    "resolved_query": plan_data.pop("resolved_query"),
+                    "needs_clarification": plan_data.pop("needs_clarification"),
+                }, ensure_ascii=False), original_query, history_text)
+                if updated_route.needs_clarification:
+                    if plan_data.get("plan") != []:
+                        raise ValueError("请求澄清时不得提交执行任务")
+                    validate_supervisor_plan(plan_data, explicit_fund_codes=explicit_fund_codes, fund_scope=fund_scope)
+                    return {**_new_plan_update([]), "route_result": updated_route}
             validated_plan = validate_supervisor_plan(
                 plan_data,
                 explicit_fund_codes=explicit_fund_codes,
@@ -291,7 +314,10 @@ async def _generate_new_plan(
                 "[Supervisor] Generated and validated plan with %s tasks",
                 len(validated_plan),
             )
-            return _new_plan_update(validated_plan)
+            update = _new_plan_update(validated_plan)
+            if updated_route:
+                update["route_result"] = updated_route
+            return update
         except (json.JSONDecodeError, ValidationError, PlanValidationError, ValueError) as exc:
             logger.warning(
                 "[Supervisor] Invalid plan on attempt %s/%s: %s",

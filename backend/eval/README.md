@@ -9,6 +9,11 @@
 | RAG 检索 | `targets/rag_target.py`（直连 GPU `/fund_reports/search`） | 检索器本身的召回 & 排序质量 |
 | Agent 端到端 | `targets/service_target.py`（调用 Docker 后端） | 路由→工具调用→回答 全链路 |
 
+后端现已接入本地意图级联。本地接受时省去前置 LLM 路由，范围线索和问题补全在下游已有调用中完成；
+拒识或依赖上下文的追问仍可能回退 LLM。`route_result` SSE 可能更新多次，服务 target 使用最近事件的意图。
+本地覆盖率和完整系统的调用节省比例应分别统计；本地模块的离线评测不包含 LLM 回退结果。
+接入设计见[后端架构](../docs/ARCHITECTURE.md)，部署与功能验证见[Docker 说明](../../backend-docker/README.md#验证)。
+
 ## 指标
 
 ### RAG 检索（5 个）
@@ -106,6 +111,7 @@
   "expected_tool_calls": [],
   "note": "159101: chunk=... id=...；159125: chunk=... id=..."
 }
+```
 
 ## 快速开始
 
@@ -124,13 +130,14 @@ python -m eval.runners.run_retrieval_eval --experiment-prefix v1-baseline
 # 3) 跑 Agent 端到端评测（默认调用 http://127.0.0.1:8800）
 python -m eval.runners.run_answer_eval --experiment-prefix v1-baseline --concurrency 2
 
-# 跳过 LLM-judge 仅跑规则指标（更快、零成本）
+# 跳过 LLM-judge 仅跑规则指标；业务 LLM 与 LangSmith 调用仍可能产生费用
 python -m eval.runners.run_retrieval_eval --no-judge
 python -m eval.runners.run_answer_eval --no-judge
 ```
 
 `--no-judge` 只跳过 Judge LLM 调用。数据集读取、实验记录和结果上报仍由
 LangSmith 完成，因此始终需要有效的 `LANGSMITH_API_KEY`。
+Answer 评测中的业务路由回退、规划和回答仍可能调用业务 LLM，`--no-judge` 不表示整个评测零成本。
 
 每次运行后：
 - 结果同步到 LangSmith 项目 `fund-analyser-eval`

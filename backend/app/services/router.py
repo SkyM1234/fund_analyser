@@ -1,4 +1,4 @@
-"""单级意图分类，并提取当前问题的基金范围依据。"""
+"""本地意图分流；拒识及依赖上下文的追问回退 LLM。"""
 import asyncio
 import json
 import logging
@@ -12,6 +12,7 @@ from app.core.config import get_settings
 from app.core.llm_concurrency import llm_ainvoke
 from app.tools.conversation_utils import request_history_for_prompt
 from app.tools.llm_json import extract_json_block
+from app.services.local_intent import classify_local
 
 if TYPE_CHECKING:
     from langchain_core.messages import BaseMessage
@@ -46,7 +47,8 @@ class RouteResult(BaseModel):
     ]
     scope_basis: list[ScopeBasis] = Field(default_factory=list, max_length=50)
     resolved_query: str = Field(default="", max_length=8000)
-    needs_clarification: StrictBool = False
+    # None 表示本地仅完成分类，由下游已有调用判断上下文和澄清。
+    needs_clarification: StrictBool | None = False
 
 
 class RouteClassificationError(RuntimeError):
@@ -110,6 +112,8 @@ def _parse_route(content: object, query: str, history_text: str) -> RouteResult:
     if not isinstance(raw, dict) or not required.issubset(raw):
         raise ValueError("分类结果缺少必填字段")
     result = RouteResult.model_validate(raw)
+    if result.needs_clarification is None:
+        raise ValueError("LLM 路由必须完成澄清判断")
     if not result.resolved_query:
         raise ValueError("resolved_query 不能为空")
     if result.intent != "fund_query" and result.scope_basis:
@@ -141,7 +145,34 @@ async def route_query(
     for pattern in CHITCHAT_PATTERNS:
         if re.fullmatch(pattern + r"[\s!！。.?？,，~～]*", query_clean, re.IGNORECASE):
             return RouteResult(intent="chitchat", resolved_query=query_clean)
+    if not _requires_context_routing(query_clean, history_messages or []):
+        try:
+            local = await classify_local(query_clean)
+            # 本地 needs_clarification 是历史拒识标志，不能透传给业务分支。
+            if local["intent"] is not None:
+                logger.info("[Router] Local intent=%s stage=%s", local["intent"], local["stage"])
+                return RouteResult(intent=local["intent"], needs_clarification=None)
+        except Exception as exc:
+            logger.warning("[Router] Local routing failed, using LLM: %s", type(exc).__name__)
     return await _llm_classify(query_clean, history_messages)
+
+
+def _requires_context_routing(query: str, messages: "list[BaseMessage]") -> bool:
+    """当前分类器仅看 query；明显指代及澄清回复不能据此锁定类别。"""
+    if re.search(r"它|他们|这只|那只|这些|那些|这几|那几|其中|上述|前者|后者|同上|刚才|之前|上面|前面", query):
+        return True
+    if re.search(r"^(那|还有|继续|再比较|再查)|呢[\s？?。！!]*$", query):
+        return True
+    if re.fullmatch(r"[\d\s,，、和与]+", query):
+        return True
+    history = list(messages)
+    if history and getattr(history[-1], "type", None) == "human" and str(history[-1].content).strip() == query:
+        history.pop()
+    if history and getattr(history[-1], "type", None) == "ai":
+        asking = re.search(r"请.{0,30}(补充|明确|提供)|你指的是|哪些条件", str(history[-1].content))
+        # 名称、条件等短回复可能是在补充上一轮，完整的新问题仍按当前句分类。
+        return bool(asking and not re.search(r"查询|比较|什么|如何|为什么|哪些|多少|是否|推荐|[？?]", query))
+    return False
 
 
 async def _llm_classify(

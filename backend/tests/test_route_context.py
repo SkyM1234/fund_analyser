@@ -29,6 +29,13 @@ def route_data(query="159103的费率", **changes):
 
 
 class RouteSchemaTests(unittest.TestCase):
+    def test_pending_local_context_survives_checkpoint_serialization(self):
+        route = RouteResult(intent="fund_query", needs_clarification=None)
+        restored = _serializer.loads_typed(_serializer.dumps_typed(route))
+        self.assertEqual(restored, route)
+        self.assertIsNone(restored.needs_clarification)
+        self.assertEqual(route_after_intent({"route_result": restored}), "fund_scope")
+
     def test_scope_evidence_survives_checkpoint_serialization(self):
         route = RouteResult.model_validate(route_data())
         restored = _serializer.loads_typed(_serializer.dumps_typed(route))
@@ -113,6 +120,13 @@ class RequestHistoryTests(unittest.TestCase):
 
 
 class ClassificationFailureTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        local = patch("app.services.router.classify_local", new=AsyncMock(return_value={
+            "intent": None, "stage": "clarification", "needs_clarification": True,
+        }))
+        local.start()
+        self.addCleanup(local.stop)
+
     async def test_invalid_json_retries_and_recovers(self):
         with patch("app.services.router.ChatOpenAI"), patch(
             "app.services.router.llm_ainvoke", new=AsyncMock(side_effect=[

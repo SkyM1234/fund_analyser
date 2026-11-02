@@ -39,7 +39,7 @@ MAX_COMPLIANCE_RETRIES = 1  # 合规不通过后最多允许 synthesizer 重新�
 
 # ===== 路由节点 =====
 async def route_node(state: MultiAgentState):
-    """新一轮入口：识别意图和范围线索，清理上一轮执行状态。"""
+    """新一轮入口：识别意图，清理上一轮执行状态。"""
     messages = state["messages"]
 
     if not messages:
@@ -213,6 +213,8 @@ async def direct_answer_node(state: MultiAgentState):
             "role": "system",
             "content": (
                 "你是基金分析助手。回答通用金融知识问题，保持客观、简洁、易懂；"
+                "结合历史理解当前问题中的省略和指代，新话题不继承旧对象；"
+                "必要信息不足或指代有歧义时，直接请用户补充，不猜测。"
                 "不要提供具体投资建议、基金推荐、收益预测或买卖指令。"
             ),
         },
@@ -390,6 +392,9 @@ def should_continue_planning(state: MultiAgentState):
     """决定是否进入下一批调度。"""
     if state.get("planning_error"):
         return "planning_failure"
+    route = state.get("route_result")
+    if route and route.needs_clarification is True:
+        return "clarification"
 
     plan = state.get("plan", [])
 
@@ -637,6 +642,7 @@ def build_multi_agent_graph(checkpointer: BaseCheckpointSaver):
             "dependency_blocker": "dependency_blocker",
             "planning_failure": "planning_failure_handler",
             "synthesizer": "synthesizer",
+            "clarification": "clarification",
         }
     )
     graph.add_conditional_edges(

@@ -745,7 +745,11 @@ async def _run_chat_turn(
                     node_name = metadata.get("langgraph_node")
                     is_node_level_event = event.get("name") == node_name
 
-                    if node_name == "route" and is_node_level_event and not _route_emitted:
+                    if (
+                        node_name in {"route", "fund_scope", "supervisor"}
+                        and is_node_level_event
+                        and (node_name != "route" or not _route_emitted)
+                    ):
                         output = event.get("data", {}).get("output")
                         route_result = output.get("route_result") if isinstance(output, dict) else None
                         intent = (

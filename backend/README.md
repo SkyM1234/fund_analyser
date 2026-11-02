@@ -31,6 +31,7 @@ MySQL / PostgreSQL / Redis             rag-mcp     cn-funds-mcp
 - PostgreSQL：LangGraph checkpoint 和会话消息状态。
 - Redis：缓存、限流、令牌状态、Celery broker/result backend 和 SSE 事件转发。
 - 多 Agent：路由、基金范围识别、任务规划、RAG/市场数据获取、依赖结果分析、结果冲突反思、合规检查和最终回答生成。
+- 意图入口：本地规则、BGE 向量和 MacBERT 六分类级联；拒识或依赖上下文的追问回退 LLM。
 
 详细的图编排说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
@@ -41,12 +42,13 @@ MySQL / PostgreSQL / Redis             rag-mcp     cn-funds-mcp
 - 可访问的 DeepSeek 兼容 LLM API。
 - PostgreSQL、MySQL、Redis。
 - 可访问的 embedding/RAG 服务；默认地址为 `http://<GPU_HOST>:8001`。
+- 本地意图模型：`../embedding_model/bge-base-zh-v1.5/` 与 `../models/intent-macbert-200-v2-epoch6/best/`。
 
 Docker 部署还需要 Docker Compose。embedding 服务使用 GPU 时，需要 NVIDIA Container Toolkit 和本地 embedding 模型目录。
 
 ## Docker 部署
 
-仓库将基础设施、向量检索服务和后端拆分为三个 Compose 项目。请按下列顺序启动。
+基础设施、Milvus、embedding 服务和后端分别由 Compose 管理。请按下列顺序启动。
 
 ```powershell
 # 在仓库根目录执行
@@ -54,6 +56,9 @@ cd sql-docker
 docker compose up -d
 
 cd ..\milvus-docker
+docker compose up -d
+
+cd ..\embedding-service-docker
 docker compose up -d
 
 cd ..\backend-docker
@@ -107,6 +112,9 @@ docker compose exec backend python -m scripts.create_admin --username admin --pa
 - 健康检查：`http://localhost:8800/api/health`
 
 `backend-docker` 使用 `sql-docker_default` 和 `milvus` 两个外部网络；若前两个 Compose 项目未启动，后端容器无法启动或无法连接依赖服务。
+
+本地分类所需挂载、CPU/GPU 镜像、代码更新及临时容器测试见
+[后端 Docker 说明](../backend-docker/README.md)。
 
 ## 本地开发
 
@@ -165,6 +173,12 @@ Worker 是独立进程，会自行初始化 Redis、数据库连接池和 MCP �
 | `LLM_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容 LLM 基础地址。 |
 | `LLM_MODEL` | `deepseek-v4-flash` | LLM 模型名。 |
 | `LLM_MAX_CONCURRENCY` | `10` | 单进程内 LLM 调用并发上限。 |
+| `INTENT_ROUTES` | `["rules","vector","classifier"]` | 启用的本地层，按固定级联顺序执行；`[]` 关闭本地级联。 |
+| `INTENT_CPU` / `INTENT_CPU_THREADS` | `false` / `2` | 本地模型设备和 CPU 线程数；Docker 默认 `INTENT_CPU=true`。 |
+| `INTENT_CLASSIFIER_MODEL` | 空 | 空值使用 `models/intent-macbert-200-v2-epoch6/best`；可指定模型目录。 |
+| `INTENT_EMBEDDING_MODEL` | 空 | 空值使用 `embedding_model/bge-base-zh-v1.5`；可指定模型目录。 |
+| `INTENT_VECTOR_THRESHOLD` / `INTENT_VECTOR_MARGIN` | `0.85` / `0.06` | 向量接受阈值与类别分差。 |
+| `INTENT_CLASSIFIER_THRESHOLD` / `INTENT_CLASSIFIER_MARGIN` | `0.85` / `0.15` | 分类模型接受阈值与类别分差。 |
 | `GPU_HOST` / `GPU_PORT` | `localhost` / `8001` | embedding/RAG 服务地址。 |
 | `POSTGRES_HOST` / `POSTGRES_PORT` | `GPU_HOST` / `5432` | LangGraph checkpoint 数据库地址。 |
 | `MYSQL_HOST` / `MYSQL_PORT` | `GPU_HOST` / `3306` | MySQL 地址。 |
@@ -179,6 +193,10 @@ Worker 是独立进程，会自行初始化 Redis、数据库连接池和 MCP �
 | `MCP_MAX_CALLS_PER_TOOL` | `20` | 单用户、单工具的限流窗口内调用上限。 |
 
 默认 MCP 配置会从 `backend/mcp/` 中启动 `cn-funds-mcp-master` 和 `rag-mcp`。因此本地运行时，`node` 和当前 Python 环境必须位于 `PATH` 中。
+
+模型默认路径相对于 `intent_classifier` 所在的项目根目录。Docker 中该根目录为 `/opt/fund_analyser`，
+自定义路径也应使用容器内路径。Compose 显式转发的变量及覆盖方式见
+[Docker 配置](../backend-docker/README.md#本地分类器与挂载)。
 
 ## API
 
@@ -225,7 +243,7 @@ Authorization: Bearer <access_token>
 | --- | --- |
 | `message_start` | 已归档的助手答案开始发布，客户端应重置当前回答内容。 |
 | `token` | 审查并归档后的答案片段，数据格式为 `{"delta": "..."}`；草稿不对客户端发布。 |
-| `route_result` | 路由识别结果。 |
+| `route_result` | 意图及上下文状态；入口和下游解析后可多次发送，应使用最新结果。 |
 | `plan_created` | Supervisor 生成的任务计划。 |
 | `agent_start` / `agent_end` | 子 Agent 的执行状态。 |
 | `tool_call` / `tool_result` | MCP 工具调用及其结果。 |
@@ -238,7 +256,10 @@ Authorization: Bearer <access_token>
 
 ```powershell
 # 在 backend/ 下运行单元测试
-pytest -q
+python -m unittest discover -s tests -q
+
+# 真实本地模型检查，不调用外部 LLM
+python -m scripts.verify_local_intent
 
 # 创建或提升管理员
 python -m scripts.create_admin --username admin --password change-me --email admin@example.com
@@ -255,27 +276,45 @@ docker compose logs -f worker
 
 ### 路由与范围确认
 
-路由保持单级意图分类：`fund_query` 表示能通过 `fund_scope` 确认具体基金或板块候选集合；
+路由使用同一套六分类标签：`fund_query` 表示能通过 `fund_scope` 确认具体基金或板块候选集合；
 `fund_screening` 表示没有明确基金或板块范围，需要按持仓、规模等事实条件反查基金。
 例如“新能源板块中规模超过 10 亿的基金”属于 `fund_query`，“哪些基金规模超过 10 亿”属于 `fund_screening`。
 
-`route_result` 除 `intent` 外还携带 `scope_basis`（`kind/value/source`）、`resolved_query` 和
-`needs_clarification`，并通过同名 SSE 事件返回。范围依据是原文线索，不等于已确认基金；
+入口默认使用 `intent_classifier` 的规则 → 向量 → 分类模型级联。已接受的问题直接进入下游，
+不再调用 LLM 路由或单独调用 LLM 补字段；拒识、模型不可用和明显依赖上下文的追问回退原 LLM 路由。
+当前本地模型只接收当前问题，不将所有带历史的问题都视为需要回退。
+
+`route_result` 除 `intent` 外还保留 `scope_basis`（`kind/value/source`）、`resolved_query` 和
+`needs_clarification`。本地接受时三者分别为 `[]`、`""`、`null`，表示尚未解析上下文；
+`null` 不等于需要用户澄清。基金查询由 `fund_scope` 在原有调用中提取线索、补全问题、判断歧义，
+并更新 `route_result`，供后续规划使用；筛选问题由 `supervisor` 在规划调用中补全并判断是否缺少条件，
+需要澄清时不提交任务。通用金融问题由回答节点直接结合历史理解，必要时请求用户补充。
+`route_result` SSE 事件会在入口以及下游完成上下文解析后发送，消费者应使用最新结果。
+范围依据是原文线索，不等于已确认基金；
 代码、名称和板块的类型分别为 `fund_code`、`fund_name`、`sector`，来源为 `current` 或 `history`。
 缺少对象或名称歧义进入澄清分支；板块候选覆盖不全仍可继续查询，并保留覆盖状态。
-分类失败最多尝试两次，每次上限 30 秒，耗尽后进入任务错误及重试流程，不回退为通用知识回答。
+LLM 回退失败最多尝试两次，每次上限 30 秒，耗尽后进入任务错误及重试流程，不回退为通用知识回答。
 新问题清理旧执行范围和计划，保留消息与历史归档；checkpoint 恢复继续本轮执行。
+
+本地模型按进程惰性加载并在工作线程推理。字段来源、范围校验、checkpoint 兼容和调用节省边界见
+[架构说明](docs/ARCHITECTURE.md)；模型与阈值见[配置表](#配置)，挂载与镜像更新见
+[Docker 说明](../backend-docker/README.md)。
 
 Docker 验证：
 
 ```powershell
 docker exec fund-backend python -m unittest discover -s tests -q
+
+docker exec fund-backend python -m scripts.verify_local_intent
 docker exec fund-backend python -m scripts.verify_routing
 docker exec fund-backend python -m scripts.verify_phase_one --clarification
 ```
 
-`verify_routing` 使用 `eval/datasets/routing.jsonl` 调用实际模型，检查分类、范围依据、
-澄清标志和问题补全；`--clarification` 检查实际 API、Celery、SSE 回放与落盘，并清理临时账号和会话。
+`verify_routing` 使用 `eval/datasets/routing.jsonl` 检查实际入口分类；仅对已完成上下文解析的
+LLM 回退结果检查范围依据、澄清标志和问题补全，本地接受结果标记 `context_deferred=true`。
+下游补全及调用次数由 `tests/test_local_intent_integration.py` 验证。
+`--clarification` 检查实际 API、Celery、SSE 回放与落盘，并清理临时账号和会话。
+完整验证命令及本次接入记录见[Docker 验证说明](../backend-docker/README.md#验证)。
 
 ### SSE 一直等待，没有事件
 

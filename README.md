@@ -8,6 +8,7 @@
 
 - 基金年报检索：基于 BGE-M3、Milvus 和重排序的混合检索。
 - 基金范围识别：支持基金代码、名称、别名和跨基金问题。
+- 本地意图分流：规则、向量和 MacBERT 六分类级联；本地接受时省去前置 LLM 路由调用。
 - 多 Agent 编排：路由、范围确认、规划、RAG 检索、实时数据、结果分析、冲突反思和合规检查。
 - 流式问答：FastAPI 通过 SSE 实时返回回答、计划、Agent 状态和工具调用。
 - 用户与会话：注册登录、刷新令牌、持久化会话和会话回溯。
@@ -39,6 +40,10 @@ MySQL / PostgreSQL / Redis                rag-mcp      cn-funds-mcp
 基金年报 PDF -> MinerU -> Markdown 清洗/图表补充 -> 向量化 -> Milvus
 ```
 
+Worker 入口先做本地意图分类，拒识或明显依赖上下文的追问回退 LLM。
+范围线索、问题补全和用户澄清合并到原有范围确认、规划或回答节点中，避免单独调用 LLM 补字段。
+详细流程见[后端架构](backend/docs/ARCHITECTURE.md)。
+
 ## 仓库结构
 
 ```text
@@ -47,6 +52,7 @@ fund_analyser/
 ├── frontend-docker/          # 前端 Docker Compose
 ├── backend/                  # FastAPI、Celery、LangGraph、MCP 与测试
 ├── backend-docker/           # 后端 API 和 Worker Docker Compose
+├── intent_classifier/        # 本地意图级联、六分类模型训练与验证
 ├── sql-docker/               # PostgreSQL、MySQL、Redis
 ├── milvus-docker/            # Milvus、Attu
 ├── embedding-service-docker/ # embedding/RAG 服务
@@ -55,6 +61,7 @@ fund_analyser/
 ├── annual_reports_2025_funds/# 原始基金年报（本地数据，已忽略）
 ├── markdown_mineru/          # 解析后的 Markdown（本地数据，已忽略）
 ├── embedding_model/          # BGE 模型文件（本地数据，已忽略）
+├── models/                   # MacBERT 分类模型等本地权重（已忽略）
 └── download_fund_reports.py  # 基金年报下载与校验脚本
 ```
 
@@ -67,6 +74,8 @@ fund_analyser/
 - Docker Desktop 与 Docker Compose。
 - NVIDIA GPU、NVIDIA 驱动和 NVIDIA Container Toolkit，用于 embedding/RAG 服务。
 - 本地模型目录 `embedding_model/`，其中包含 `bge-m3` 和 `bge-reranker-v2-m3`。
+- 默认本地意图级联还需 `embedding_model/bge-base-zh-v1.5/` 和
+  `models/intent-macbert-200-v2-epoch6/best/`；模型准备见[意图模块说明](intent_classifier/README.md#模型和接受条件)。
 - DeepSeek 或其他 OpenAI 兼容 LLM 的 API 密钥。
 
 ### 1. 配置环境变量
@@ -101,7 +110,12 @@ DEEPSEEK_API_KEY=sk-your-key
 MYSQL_ROOT_PASSWORD=replace-with-a-strong-password
 JWT_SECRET_KEY=replace-with-a-random-production-secret
 CORS_ORIGINS=http://localhost:5173
+INTENT_ROUTES=["rules","vector","classifier"]
+INTENT_CPU=true
 ```
+
+Docker 默认使用 CPU 进行本地意图推理，embedding/RAG 服务仍使用其独立 GPU 配置。
+`INTENT_ROUTES=[]` 可关闭本地级联；拒识和本地模型不可用时也会回退 LLM。
 
 ### 2. 启动基础服务
 
@@ -127,11 +141,12 @@ Invoke-WebRequest http://localhost:8001/health
 
 ```powershell
 cd ..\backend-docker
-docker compose up -d --build
+docker compose up -d --build backend
 
 # 首次启动或迁移更新后执行
 docker compose exec backend alembic -c /app/alembic.ini upgrade head
 docker compose exec backend python -m scripts.create_admin --username admin --password change-me
+docker compose up -d --build worker beat
 ```
 
 默认启动一个 Celery Worker。要增加并发处理能力，扩展独立 Worker 实例：
@@ -139,6 +154,9 @@ docker compose exec backend python -m scripts.create_admin --username admin --pa
 ```powershell
 docker compose up -d --scale worker=4
 ```
+
+新增分类模块和权重挂载到容器 `/opt/fund_analyser`。更新依赖需要重建镜像，更新挂载或环境变量需要
+重新创建容器，单纯 `restart` 不会更新配置；具体步骤见[后端 Docker 说明](backend-docker/README.md)。
 
 ### 4. 启动前端
 
@@ -274,12 +292,18 @@ celery -A app.core.celery_app worker --pool=solo -Q agent_queue --loglevel=info
 
 ## 测试与评测
 
-后端单元测试：
+推荐在 Docker 中验证后端及意图模块：
 
 ```powershell
-cd backend
-pytest -q
+cd backend-docker
+docker compose run --rm --no-deps -T backend python -m unittest discover -s tests -q
+docker compose run --rm --no-deps -T backend python -m unittest discover -s /opt/fund_analyser/intent_classifier/tests -q
+docker compose run --rm --no-deps -T backend python -m scripts.verify_local_intent
 ```
+
+最后一条使用真实本地模型，验证本地已接受的问题不调用路由 LLM；不会调用外部 LLM API。
+实际路由及 API/Celery/SSE 验证命令、接入验证记录见[Docker 验证说明](backend-docker/README.md#验证)。
+本地开发环境也可在 `backend/` 下运行 `python -m unittest discover -s tests -q`。
 
 评测框架位于 `backend/eval/`，提供 RAG 检索与 Agent 端到端回答的 LangSmith 评测：
 
@@ -318,7 +342,9 @@ docker compose logs -f worker
 
 - [前端说明](frontend/README.md)
 - [后端说明](backend/README.md)
+- [后端 Docker 部署与验证](backend-docker/README.md)
 - [后端架构](backend/docs/ARCHITECTURE.md)
+- [本地意图分类](intent_classifier/README.md)
 - [向量化流程](vectorize/README.md)
 - [评测框架](backend/eval/README.md)
 - [MinerU 部署摘要](mineru-docker/MINERU_DEPLOY_SUMMARY.md)

@@ -6,6 +6,8 @@
 """
 from functools import lru_cache
 import os
+from typing import Literal
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,6 +24,17 @@ class Settings(BaseSettings):
     ).lower() in {"1", "true", "yes", "on"}
     LLM_THINKING_LANGUAGE: str = os.getenv("LLM_THINKING_LANGUAGE", "中文")
     LLM_MAX_CONCURRENCY: int = int(os.getenv("LLM_MAX_CONCURRENCY", "10"))  # 单进程内并发 LLM 调用上限
+
+    # 本地意图级联；空列表禁用本地分类，模型按 worker 进程惰性加载。
+    INTENT_ROUTES: list[Literal["rules", "vector", "classifier"]] = ["rules", "vector", "classifier"]
+    INTENT_CPU: bool = False
+    INTENT_CPU_THREADS: int = Field(default=2, ge=1)
+    INTENT_CLASSIFIER_MODEL: str = ""
+    INTENT_EMBEDDING_MODEL: str = ""
+    INTENT_VECTOR_THRESHOLD: float = Field(default=0.85, ge=0, le=1)
+    INTENT_VECTOR_MARGIN: float = Field(default=0.06, ge=0, le=1)
+    INTENT_CLASSIFIER_THRESHOLD: float = Field(default=0.85, ge=0, le=1)
+    INTENT_CLASSIFIER_MARGIN: float = Field(default=0.15, ge=0, le=1)
 
     # GPU（图形处理器）
     GPU_HOST: str = os.getenv("GPU_HOST", "localhost")

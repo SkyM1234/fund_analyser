@@ -28,6 +28,9 @@ x-backend-env: &backend-env
   - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173}
   # ── 其他 ──
   - LLM_MAX_CONCURRENCY=${LLM_MAX_CONCURRENCY:-10}
+  - 'INTENT_ROUTES=${INTENT_ROUTES:-["rules","vector","classifier"]}'
+  - INTENT_CPU=${INTENT_CPU:-true}
+  - PYTHONPATH=/app:/opt/fund_analyser
   - MCP_ENABLED=${MCP_ENABLED:-true}
   # ── 任务租约 / 恢复 ──
   - TASK_LEASE_SECONDS=${TASK_LEASE_SECONDS:-45}
@@ -37,6 +40,9 @@ x-backend-env: &backend-env
 
 x-backend-volumes: &backend-volumes
   - ../backend:/app:ro
+  - ../intent_classifier:/opt/fund_analyser/intent_classifier:ro
+  - ../models:/opt/fund_analyser/models:ro
+  - ../embedding_model:/opt/fund_analyser/embedding_model:ro
   - backend_logs:/app/logs
   # 匿名卷：防止宿主机目录覆盖容器内构建的 node_modules
   - /app/mcp/cn-funds-mcp-master/node_modules

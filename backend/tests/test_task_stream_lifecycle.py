@@ -116,6 +116,18 @@ class AnswerPublicationTests(unittest.IsolatedAsyncioTestCase):
         events = await self.exercise_stream(extra_events=[nested])
         self.assertEqual([event[1] for event in events], ["message_start", "token"])
 
+    async def test_route_context_updates_are_published_after_local_classification(self):
+        initial = {"intent": "fund_query", "needs_clarification": None, "scope_basis": [], "resolved_query": ""}
+        resolved = {**initial, "needs_clarification": False, "resolved_query": "159103的持仓",
+                    "scope_basis": [{"kind": "fund_code", "value": "159103", "source": "current"}]}
+        node_events = []
+        for node, route in [("route", initial), ("fund_scope", resolved)]:
+            event = {"event": "on_chain_end", "name": node, "metadata": {"langgraph_node": node},
+                     "data": {"output": {"route_result": route}}}
+            node_events.extend([event, {**event, "name": "RunnableSequence"}])
+        events = await self.exercise_stream(extra_events=node_events)
+        self.assertEqual([event[2] for event in events if event[1] == "route_result"], [initial, resolved])
+
     def test_incomplete_or_unarchived_answer_is_rejected(self):
         for snapshot in (
             SimpleNamespace(next=("compliance",), values={"final_answer": "Draft"}),

@@ -4,6 +4,11 @@
 首个接受结果立即返回。未接受的问题由上层调用 LLM 继续识别意图。
 本模块只处理当前 `query`，模型和例句全部本地加载；LLM 调用由上层系统负责。
 
+后端已在 [`local_intent.py`](../backend/app/services/local_intent.py) 接入本级联。本地接受后仅确定意图，
+上下文解析合并到已有的基金范围确认或规划调用中，不单独调用 LLM 补字段。
+本地拒识或明显依赖历史才能分类的问题回退 LLM；后端配置及延迟补全字段的语义见
+[后端 README](../backend/README.md#路由与范围确认)。
+
 当前基线使用 `models/intent-macbert-200-v2-epoch6/best`，分类接受阈值为 **0.85**。
 训练、数据来源和回归集说明分别见：
 
@@ -117,7 +122,42 @@ softmax 最高分及类别分差。两项都达标才接受，否则交给下一
 不能据此直接要求用户补充问题。是否需要用户澄清，由后续业务流程决定。
 本模块不调用 LLM，也不生成用户澄清问题。
 
+## 后端接入
+
+后端 `route_query()` 先识别明显依赖上下文的追问，其他输入调用本地级联。本地接受后返回
+`RouteResult(intent=..., scope_basis=[], resolved_query="", needs_clarification=None)`，
+基金范围与问题补全由下游原有调用完成；本地拒识或异常时调用原 LLM 路由。
+
+| 状态 | 本模块的 `needs_clarification` | 后端的 `needs_clarification` |
+| --- | --- | --- |
+| 本地接受 | `false`，表示已完成分类 | `null`，表示尚未解析上下文 |
+| 本地拒识 | `true`，表示交给 LLM | 由 LLM 返回实际澄清判断，不直接透传 |
+| 下游完成上下文解析 | 不处理 | `true/false`，表示是否需要用户补充信息 |
+
+完整数据流、字段校验和 SSE 更新见[后端架构](../backend/docs/ARCHITECTURE.md)。
+部署依赖、挂载与环境变量见[Docker 说明](../backend-docker/README.md)。
+后端只需要推理依赖，已列入 `backend/requirements.txt` 和 `backend-docker/requirements.txt`；
+本目录 `requirements.txt` 另包含训练所需依赖。
+
+在 `backend-docker/` 下检查实际模型与后端适配：
+
+```powershell
+docker compose run --rm --no-deps -T backend python -m scripts.verify_local_intent
+docker compose run --rm --no-deps -T backend python -m unittest discover -s /opt/fund_analyser/intent_classifier/tests -q
+```
+
+在只读模型挂载中使用级联 CLI 生成报告时，将输出写入可写目录：
+
+```powershell
+docker compose run --rm --no-deps -T backend python -m intent_classifier.cascade --query "159103的持仓" --cpu --output-dir /tmp/intent-report
+```
+
+`--rm` 会在退出后删除容器内临时报告；需要保留时，另行挂载可写输出目录。
+
 ## 验证结果
+
+本次后端接入验证见[Docker 验证记录](../backend-docker/README.md#接入验证记录)。
+下述 100 条回归基线属于本地分类评测，与后端端到端验证分开统计。
 
 级联报告写入 `intent_classifier/reports/cascade/<时间戳>/`，分类模型独立评测报告写入
 `intent_classifier/reports/classifier/<时间戳>/`。通过 `--output-dir` 可以指定其他目录。

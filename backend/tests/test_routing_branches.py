@@ -16,7 +16,7 @@ class QueryRoutingTests(unittest.IsolatedAsyncioTestCase):
         for query in queries:
             with self.subTest(query=query), patch(
                 "app.services.router._llm_classify", new=AsyncMock(return_value=RouteResult(intent="fund_query")),
-            ) as classify:
+            ) as classify, patch("app.services.router.classify_local", new=AsyncMock(return_value={"intent": None})):
                 await route_query(query)
                 classify.assert_awaited_once_with(query, None)
 

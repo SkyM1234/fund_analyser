@@ -27,18 +27,20 @@ async def main():
                 errors = []
                 if result.intent != case["intent"]:
                     errors.append("intent")
-                if result.needs_clarification != case.get("needs_clarification", False):
+                context_deferred = result.needs_clarification is None
+                if not context_deferred and result.needs_clarification != case.get("needs_clarification", False):
                     errors.append("needs_clarification")
                 actual_basis = {(basis.kind, basis.value, basis.source) for basis in result.scope_basis}
-                if "basis" in case and actual_basis != {tuple(basis) for basis in case["basis"]}:
+                if not context_deferred and "basis" in case and actual_basis != {tuple(basis) for basis in case["basis"]}:
                     errors.append("scope_basis")
                 for fragment in case.get("resolved_contains", []):
-                    if fragment not in result.resolved_query:
+                    if not context_deferred and fragment not in result.resolved_query:
                         errors.append("missing:" + fragment)
                 for fragment in case.get("resolved_excludes", []):
                     if fragment in result.resolved_query:
                         errors.append("unexpected:" + fragment)
-                details = {**result.model_dump(), "branch": route_after_intent({"route_result": result})}
+                details = {**result.model_dump(), "context_deferred": context_deferred,
+                           "branch": route_after_intent({"route_result": result})}
             except Exception as exc:
                 errors = [type(exc).__name__]
                 details = {}
