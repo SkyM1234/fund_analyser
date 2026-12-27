@@ -3,7 +3,7 @@ name: Fund Analyser CI
 # 什么时候执行
 on:
   push:
-    branches: [main]
+    branches: [main, learn-ci]
 
   pull_request:
     branches: [main]
