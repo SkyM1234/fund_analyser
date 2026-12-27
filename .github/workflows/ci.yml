@@ -1,0 +1,42 @@
+name: Fund Analyser CI
+
+# 什么时候执行
+on:
+  push:
+    branches: [main]
+
+  pull_request:
+    branches: [main]
+
+  workflow_dispatch:
+
+# 仅读取仓库内容
+permissions:
+  contents: read
+
+jobs:
+  backend-test:
+
+    # 使用 GitHub 提供的 Ubuntu 环境
+    runs-on: ubuntu-latest
+
+    steps:
+      # 第一步：下载仓库代码
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # 第二步：配置 Python 环境
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      # 第三步：查看 Python 版本
+      - name: Check Python version
+        run: python --version
+
+      # 第四步：运行单元测试
+      - name: Run evaluation tests
+        working-directory: backend
+        run: |
+          python -m unittest discover -s tests -p "test_*_metrics.py" -v
