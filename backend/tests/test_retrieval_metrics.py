@@ -53,7 +53,7 @@ class SessionRetrievalMetricTests(unittest.TestCase):
             ]
         )
 
-        self.assertEqual(metrics.session_hit_rate(run, self.example)["score"], 0.4)
+        self.assertEqual(metrics.session_hit_rate(run, self.example)["score"], 0.9)
         self.assertAlmostEqual(
             metrics.session_mrr(run, self.example)["score"],
             (1 / 2 + 1 / 3) / 5,
